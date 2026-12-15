@@ -41,6 +41,7 @@ td{padding:8px 10px 8px 0;border-bottom:1px solid #f1f5f9;vertical-align:middle}
 .qty{display:flex;align-items:center;gap:6px}.qty button{width:28px;height:28px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;cursor:pointer}
 .warn{background:#fef3c7;color:#92400e;border-radius:8px;padding:10px 12px;margin-bottom:12px}
 .empty{color:var(--mut);padding:24px;text-align:center}
+.print-inv>*:not(.modal){display:none!important}.print-inv .modal{position:static;background:#fff;padding:0}.print-inv .no-print{display:none!important}
 .modal{position:fixed;inset:0;background:rgba(15,23,42,.5);display:flex;align-items:center;justify-content:center;padding:14px;z-index:50}
 .box{background:#fff;border-radius:10px;padding:18px;width:100%;max-width:440px;max-height:100%;overflow:auto}
 #toast{position:fixed;right:12px;top:calc(12px + env(safe-area-inset-top));z-index:70;display:flex;flex-direction:column;gap:6px}
@@ -288,13 +289,20 @@ let chan = null;
 function subscribe() {
   if (chan) sb.removeChannel(chan); let t;
   chan = sb.channel('live');
-  ['retail_sales', 'stock_movements', 'notifications', 'orders', 'shifts', 'products', 'material_movements', 'purchase_orders', 'outlet_material_movements'].forEach(tb => chan.on('postgres_changes', { event: '*', schema: 'public', table: tb }, () => {
+  ['retail_sales', 'stock_movements', 'notifications', 'orders', 'shifts', 'products', 'material_movements', 'purchase_orders', 'outlet_material_movements', 'supply_requests'].forEach(tb => chan.on('postgres_changes', { event: '*', schema: 'public', table: tb }, () => {
     clearTimeout(t); t = setTimeout(async () => { if (tb === 'products') { await loadProducts().catch(() => {}); if (S.mod === 'pos' && window.__posRedraw) { window.__posRedraw(); toast('Thực đơn vừa được cập nhật'); } } refresh(); if (tb === 'notifications') { const before = (S.notifs[0] || {}).id || 0; await loadNotifs(); const n = S.notifs[0]; if (n && n.id > before && S._nr) toast(n.message, /sắp hết|thiếu/i.test(n.message)); } }, 700);
   }));
   chan.subscribe();
 }
 
 /* ============ MÀN HÌNH ============ */
+/* Đề nghị cấp hàng (patch_13): list = [{id, name, unit}] các nguyên liệu đang thiếu */
+async function askSupply(o, list) {
+  const L = list.slice(0, 10);
+  const v = await dialog('Đề nghị cấp hàng cho ' + oname(o) + ' — gửi kho trung tâm', [...L.map(x => ({ k: 'q' + x.id, l: x.name + ' — cần xin thêm bao nhiêu (' + (x.unit || 'đơn vị') + ')? Để trống nếu chưa rõ', type: 'number' })), { k: 'n', l: 'Ghi chú (gấp / mua tại chỗ / đang hết món gì…)' }], 'Gửi đề nghị');
+  if (!v) return false;
+  try { await rpc('request_supply', { p_outlet: o, p_items: L.map(x => ({ material_id: x.id, qty: v['q' + x.id] || null })), p_note: v.n || null }); toast('Đã gửi đề nghị cho kho trung tâm'); return true; } catch (e) { fail(e); return false; }
+}
 const needOutlet = () => h('div', { class: 'empty' }, 'Tài khoản chưa được gán điểm bán. Liên hệ quản trị để được gán.');
 const sellable = rows => { const a = {}; rows.filter(x => x.qc_status === 'PASS' && !x.locked && x.expires_on >= vnDate()).forEach(x => a[x.product_id] = (a[x.product_id] || 0) + x.qty); return a; };
 
@@ -311,6 +319,8 @@ async function posView() {
   const rawLeft = () => { const L = {}; recs.forEach(r => L[r.material_id] = +r.have);
     Object.entries(cart).forEach(([pid, n]) => { const extra = Math.max(0, n - (avail[pid] || 0)); if (extra) recs.filter(r => r.product_id === pid).forEach(r => L[r.material_id] -= +r.need * extra); }); return L; };
   const canMakeOne = pid => { const rs = recs.filter(r => r.product_id === pid); if (!auto || !rs.length) return false; const L = rawLeft(); return rs.every(r => L[r.material_id] + 1e-9 >= +r.need); };
+  const lack = pid => { if (!auto) return ''; const L = rawLeft(), r = recs.find(x => x.product_id === pid && L[x.material_id] + 1e-9 < +x.need); return r ? r.material_name : ''; };
+  const lackAll = () => { const m = new Map(); recs.forEach(r => { if (+r.have + 1e-9 < +r.need && !(avail[r.product_id] > 0)) { const e = m.get(r.material_id) || { id: r.material_id, name: r.material_name, unit: r.material_unit, prods: new Set() }; e.prods.add(r.product_id); m.set(r.material_id, e); } }); return [...m.values()]; };
   const canAdd = pid => (cart[pid] || 0) < (avail[pid] || 0) || canMakeOne(pid); let pay = 'cash', disc = '', note = '', ref = uid(), busy = false;
   const root = h('div'), canDisc = !is('OUTLET_STAFF');
   let cat = '';
@@ -321,11 +331,13 @@ async function posView() {
     const sum = total(), d = Math.min(+disc || 0, sum);
     root.replaceChildren(h('div', {},
       !shift.length ? h('div', { class: 'warn' }, 'Chưa mở ca tại điểm bán này. Vào "Ca bán & chốt ca" để mở ca trước khi bán.') : null,
+      (() => { const la = lackAll(); return la.length && auto ? h('div', { class: 'warn' }, h('b', {}, 'Có món đang hết vì thiếu nguyên liệu: '), la.map(x => x.name + ' (' + x.prods.size + ' món)').join(', ') + '. ',
+        h('button', { class: 'btn amber sm', style: 'margin-left:6px', onclick: async () => { if (await askSupply(o, la)) go('pos'); } }, 'Đề nghị cấp hàng')) : null; })(),
       h('div', { class: 'pos' },
         h('div', {}, chips(), h('div', { class: 'tiles' }, S.products.filter(p => p.active && (!cat || (p.category || 'Khác') === cat)).map(p => {
           const left = (avail[p.id] || 0) - (cart[p.id] || 0), mk = left <= 0 && canMakeOne(p.id);
           return h('button', { class: 'tile', disabled: (left <= 0 && !mk) || !shift.length, onclick: () => { cart[p.id] = (cart[p.id] || 0) + 1; draw(); } },
-            h('b', {}, p.name), h('div', {}, fm(p.retail_price)), h('span', {}, left > 0 ? 'Còn ' + left : mk ? 'Làm theo order' : 'Hết hàng'));
+            h('b', {}, p.name), h('div', {}, fm(p.retail_price)), h('span', {}, left > 0 ? 'Còn ' + left : mk ? 'Làm theo order' : 'Hết hàng' + (lack(p.id) ? ' · thiếu ' + lack(p.id) : '')));
         }))),
         h('div', { class: 'card cart' }, h('h3', {}, 'Giỏ hàng'),
           Object.keys(cart).length ? Object.entries(cart).map(([id, n]) => h('div', { class: 'ln' }, h('div', {}, pname(id), h('div', { style: 'color:var(--mut);font-size:12px' }, fm(S.products.find(p => p.id === id).retail_price) + (n > (avail[id] || 0) ? ' · làm theo order ' + (n - (avail[id] || 0)) + ' phần' : ''))),
@@ -448,27 +460,81 @@ async function dashView() {
 }
 
 const NEXT = { Draft: 'Confirmed', Confirmed: 'Production', Production: 'Ready', Ready: 'Out for Delivery', 'Out for Delivery': 'Delivered', Delivered: 'Completed' };
+const vnd = n => fm(n);
+const ordNet = r => { let s = 0, ok = true; (r.order_items || []).forEach(i => { const p = Array.isArray(i.order_item_prices) ? i.order_item_prices[0] : i.order_item_prices; if (!p) ok = false; else s += p.unit_price * i.qty; }); return ok ? { gross: s, disc: +r.discount || 0, net: Math.max(s - (+r.discount || 0), 0) } : null; };
 async function ordersView() {
-  const rows = await q(sb.from('orders').select('id,code,status,order_date,fefo_note,driver,delivered_temp,failed,customers(name),order_items(qty,product_id,order_item_prices(unit_price))').order('created_at', { ascending: false }).limit(60));
-  const canMake = is('ADMIN', 'OPERATIONS_MANAGER', 'SALES_MANAGER', 'SALES'), canDel = is('ADMIN', 'OPERATIONS_MANAGER', 'WAREHOUSE');
-  const tot = r => { let s = 0, ok = true; r.order_items.forEach(i => { const p = Array.isArray(i.order_item_prices) ? i.order_item_prices[0] : i.order_item_prices; if (!p) ok = false; else s += p.unit_price * i.qty; }); return ok ? fm(s) : '—'; };
+  const sel = 'id,code,status,order_date,fefo_note,driver,delivered_temp,failed,customer_id,customers(name,pay_terms),order_items(qty,product_id,order_item_prices(unit_price))';
+  let rows, hasNew = true;
+  try { rows = await q(sb.from('orders').select(sel + ',locked,locked_reason,discount,discount_note').order('created_at', { ascending: false }).limit(100)); }
+  catch (e) { hasNew = false; rows = await q(sb.from('orders').select(sel).order('created_at', { ascending: false }).limit(100)); }   // chưa chạy patch_14
+  const canMake = is('ADMIN', 'OPERATIONS_MANAGER', 'SALES_MANAGER', 'SALES'), canDel = is('ADMIN', 'OPERATIONS_MANAGER', 'WAREHOUSE'), canMgr = is('ADMIN', 'OPERATIONS_MANAGER', 'SALES_MANAGER');
+  const nLocked = rows.filter(r => r.locked).length; if (!S._showLocked) rows = rows.filter(r => !r.locked);
+  const stock = {};   // tồn thành phẩm so với nhu cầu (đơn chưa xuất kho)
+  if (hasNew) await Promise.all(rows.filter(r => ['Draft', 'Confirmed', 'Production', 'Ready'].includes(r.status)).map(async r => { stock[r.id] = await safe(rpc('order_stock_check', { p_order: r.id })); }));
+  const tot = r => { const n = ordNet(r); return n ? h('div', {}, h('b', {}, vnd(n.net)), n.disc > 0 ? h('div', { style: 'font-size:11px;color:var(--mut)' }, 'đã giảm ' + vnd(n.disc)) : null) : '—'; };
   const run = (fn, a, msg) => async () => { try { await rpc(fn, a); toast(msg); go('orders'); } catch (e) { fail(e); } };
-  return h('div', {}, canMake ? h('div', { class: 'row', style: 'margin-bottom:10px' }, h('button', { class: 'btn', onclick: newOrder }, '+ Đơn hàng B2B')) : null,
-    h('div', { class: 'card' }, table(['Mã', 'Khách hàng', 'Hàng', 'Tổng', 'Ngày', 'Trạng thái', 'Giao hàng / lô xuất', ''], rows.map(r => [r.code, (r.customers || {}).name, r.order_items.map(i => pname(i.product_id) + ' ×' + i.qty).join(', '), tot(r), r.order_date,
-      r.failed ? badge('Giao thất bại', 'bad') : badge(r.status, r.status === 'Cancelled' ? 'bad' : ['Delivered', 'Completed'].includes(r.status) ? 'ok' : 'info'),
-      h('div', { style: 'font-size:12px;color:var(--mut)' }, [r.driver ? 'Tài xế: ' + r.driver : '', r.delivered_temp != null ? ' · ' + r.delivered_temp + '°C' : '', r.fefo_note ? h('div', {}, r.fefo_note) : null]),
-      h('div', { class: 'row' }, NEXT[r.status] && !r.failed ? h('button', { class: 'btn sm', onclick: run('advance_order', { p_order: r.id }, '→ ' + NEXT[r.status]) }, '→ ' + NEXT[r.status]) : null,
-        ['Draft', 'Confirmed'].includes(r.status) && canMake ? h('button', { class: 'btn ghost sm', onclick: async () => { if (await confirmBox('Hủy đơn ' + r.code + '?')) run('cancel_order', { p_order: r.id }, 'Đã hủy đơn')(); } }, 'Hủy') : null,
-        r.status === 'Out for Delivery' && canDel ? [h('button', { class: 'btn ghost sm', onclick: async () => { const v = await dialog('Giao hàng ' + r.code, [{ k: 'd', l: 'Tài xế', val: r.driver || '' }, { k: 't', l: 'Giờ giao' }, { k: 'c', l: 'Nhiệt độ thùng (°C)', type: 'number', val: r.delivered_temp }, { k: 's', l: 'Người ký nhận' }]); if (!v) return; run('update_delivery', { p_order: r.id, p_driver: v.d, p_time: v.t, p_temp: v.c, p_signature: v.s }, 'Đã cập nhật giao hàng')(); } }, 'Cập nhật'),
+  const shortOf = r => (stock[r.id] || []).filter(x => x.have < x.need);
+  return h('div', {}, h('div', { class: 'row', style: 'margin-bottom:10px' }, canMake ? h('button', { class: 'btn', onclick: newOrder }, '+ Đơn hàng B2B') : null,
+      canMgr ? h('button', { class: 'btn ghost', onclick: b2bPriceDlg }, 'Giá B2B theo món') : null,
+      hasNew && nLocked ? h('button', { class: 'btn ghost', onclick: () => { S._showLocked = !S._showLocked; go('orders'); } }, (S._showLocked ? 'Ẩn' : 'Hiện') + ' đơn đã khoá (' + nLocked + ')') : null),
+    !hasNew ? h('div', { class: 'card warn' }, 'Chưa chạy patch_14.sql — chưa có giảm giá / khoá đơn.') : null,
+    h('div', { class: 'card' }, table(['Mã', 'Khách hàng', 'Hàng', 'Tổng thanh toán', 'Ngày', 'Trạng thái', 'Giao hàng / lô xuất / tồn kho', ''], rows.map(r => [r.code, (r.customers || {}).name, r.order_items.map(i => pname(i.product_id) + ' ×' + i.qty).join(', '), tot(r), r.order_date,
+      r.locked ? badge('Đã khoá', 'mut') : r.failed ? badge('Giao thất bại', 'bad') : badge(r.status, r.status === 'Cancelled' ? 'bad' : ['Delivered', 'Completed'].includes(r.status) ? 'ok' : 'info'),
+      h('div', { style: 'font-size:12px;color:var(--mut)' }, [r.driver ? 'Tài xế: ' + r.driver : '', r.delivered_temp != null ? ' · ' + r.delivered_temp + '°C' : '', r.fefo_note ? h('div', {}, r.fefo_note) : null,
+        r.locked && r.locked_reason ? h('div', {}, 'Khoá: ' + r.locked_reason) : null,
+        shortOf(r).length ? h('div', { style: 'color:var(--bad)' }, 'Thiếu thành phẩm: ' + shortOf(r).map(x => pname(x.product_id) + ' (cần ' + x.need + ', có ' + x.have + ')').join('; ') + ' → vào Sản xuất làm thêm') : (stock[r.id] && stock[r.id].length ? h('div', { style: 'color:var(--ok)' }, 'Đủ thành phẩm trong kho') : null)]),
+      h('div', { class: 'row' }, h('button', { class: 'btn ghost sm', onclick: () => showInvoice(r.id) }, 'Hóa đơn'),
+        NEXT[r.status] && !r.failed && !r.locked ? h('button', { class: 'btn sm', onclick: run('advance_order', { p_order: r.id }, '→ ' + NEXT[r.status]) }, '→ ' + NEXT[r.status]) : null,
+        hasNew && canMgr && !r.locked && !['Delivered', 'Completed', 'Cancelled'].includes(r.status) ? h('button', { class: 'btn ghost sm', onclick: async () => { const n = ordNet(r); const v = await dialog('Giảm giá / khuyến mãi — ' + r.code, [{ k: 'a', l: 'Số tiền giảm (đ) — tổng hàng ' + (n ? vnd(n.gross) : ''), type: 'number', val: r.discount || 0 }, { k: 'n', l: 'Ghi chú (hiện trên hóa đơn)', val: r.discount_note || '' }], 'Lưu'); if (!v || v.a == null) return; run('set_order_discount', { p_order: r.id, p_amount: v.a, p_note: v.n }, 'Đã cập nhật giảm giá')(); } }, 'Giảm giá') : null,
+        ['Draft', 'Confirmed'].includes(r.status) && canMake && !r.locked ? h('button', { class: 'btn ghost sm', onclick: async () => { if (await confirmBox('Hủy đơn ' + r.code + '?')) run('cancel_order', { p_order: r.id }, 'Đã hủy đơn')(); } }, 'Hủy') : null,
+        hasNew && canMgr && r.locked ? h('button', { class: 'btn amber sm', onclick: run('lock_order', { p_order: r.id, p_locked: false }, 'Đã mở khoá') }, 'Mở khoá') : null,
+        hasNew && canMgr && !r.locked && ['Draft', 'Cancelled', 'Delivered', 'Completed'].includes(r.status) ? h('button', { class: 'btn amber sm', onclick: async () => { const v = await dialog('Khoá đơn ' + r.code, [{ k: 'r', l: 'Lý do khoá (đơn sẽ bị ẩn, không thao tác tiếp, dữ liệu giữ nguyên)' }], 'Khoá'); if (!v || !v.r) return; run('lock_order', { p_order: r.id, p_locked: true, p_reason: v.r }, 'Đã khoá đơn')(); } }, 'Khoá') : null,
+        r.status === 'Out for Delivery' && canDel && !r.locked ? [h('button', { class: 'btn ghost sm', onclick: async () => { const v = await dialog('Giao hàng ' + r.code, [{ k: 'd', l: 'Tài xế', val: r.driver || '' }, { k: 't', l: 'Giờ giao' }, { k: 'c', l: 'Nhiệt độ thùng (°C)', type: 'number', val: r.delivered_temp }, { k: 's', l: 'Người ký nhận' }]); if (!v) return; run('update_delivery', { p_order: r.id, p_driver: v.d, p_time: v.t, p_temp: v.c, p_signature: v.s }, 'Đã cập nhật giao hàng')(); } }, 'Cập nhật'),
           h('button', { class: 'btn red sm', onclick: run('set_delivery_failed', { p_order: r.id, p_failed: !r.failed }, 'Đã đổi trạng thái') }, r.failed ? 'Giao lại' : 'Thất bại')] : null, is('ADMIN') ? purgeOrderBtn(r) : null)]))));
+}
+async function b2bPriceDlg() {
+  const pr = await safe(q(sb.from('product_prices').select('product_id,b2b_price,b2b_tier_price')));
+  const prods = [['', '— chọn món —'], ...S.products.filter(p => p.active).map(p => { const x = pr.find(y => y.product_id === p.id); return [p.id, p.id + ' — ' + p.name + (x && +x.b2b_price > 0 ? ' (' + vnd(x.b2b_price) + ')' : ' (chưa có giá B2B)')]; })];
+  const v = await dialog('Giá B2B theo món', [{ k: 'p', l: 'Món', opts: prods }, { k: 'a', l: 'Giá B2B thường (đ)', type: 'number' }, { k: 'b', l: 'Giá khách VIP (đ, bỏ trống = bằng giá thường)', type: 'number' }], 'Lưu giá');
+  if (!v || !v.p || !(v.a > 0)) return;
+  try { await rpc('set_b2b_price', { p_product: v.p, p_price: v.a, p_vip: v.b || null }); toast('Đã lưu giá B2B'); go('orders'); } catch (e) { fail(e); }
 }
 async function newOrder() {
   const cs = await activeCustomers(); if (!cs.length) return toast('Chưa có khách hàng nào đang hoạt động', true);
-  const prods = [['', '— chọn SKU —'], ...S.products.filter(p => p.active).map(p => [p.id, p.id + ' — ' + p.name])];
-  const v = await dialog('Đơn hàng B2B', [{ k: 'c', l: 'Khách hàng', opts: cs.map(c => [c.id, c.name]) }, { k: 'p1', l: 'SKU 1', opts: prods }, { k: 'q1', l: 'Số lượng 1', type: 'number' }, { k: 'p2', l: 'SKU 2', opts: prods }, { k: 'q2', l: 'Số lượng 2', type: 'number' }], 'Tạo đơn');
-  if (!v) return; const items = [1, 2].filter(i => v['p' + i] && v['q' + i] > 0).map(i => ({ product_id: v['p' + i], qty: v['q' + i] }));
+  const pr = await safe(q(sb.from('product_prices').select('product_id,b2b_price')));
+  const prods = [['', '— chọn món —'], ...S.products.filter(p => p.active && pr.some(x => x.product_id === p.id && +x.b2b_price > 0)).map(p => [p.id, p.id + ' — ' + p.name])];
+  const N = 5, canDisc = is('ADMIN', 'OPERATIONS_MANAGER', 'SALES_MANAGER');
+  const f = [{ k: 'c', l: 'Khách hàng', opts: cs.map(c => [c.id, c.name]) }];
+  for (let i = 1; i <= N; i++) f.push({ k: 'p' + i, l: 'Món ' + i, opts: prods }, { k: 'q' + i, l: 'Số lượng ' + i, type: 'number' });
+  if (canDisc) f.push({ k: 'd', l: 'Giảm giá / khuyến mãi (đ)', type: 'number', val: 0 }, { k: 'n', l: 'Ghi chú khuyến mãi (hiện trên hóa đơn)' });
+  const v = await dialog('Đơn hàng B2B', f, 'Tạo đơn');
+  if (!v) return; const items = []; for (let i = 1; i <= N; i++) if (v['p' + i] && v['q' + i] > 0) items.push({ product_id: v['p' + i], qty: v['q' + i] });
   if (!items.length) return toast('Chưa có dòng hàng nào', true);
-  try { await rpc('create_b2b_order', { p_customer: v.c, p_items: items }); toast('Đã tạo đơn (Draft)'); go('orders'); } catch (e) { fail(e); }
+  const a = { p_customer: v.c, p_items: items }; if (canDisc && v.d > 0) { a.p_discount = v.d; a.p_note = v.n || null; }
+  try { await rpc('create_b2b_order', a); toast('Đã tạo đơn (Draft)'); go('orders'); } catch (e) { fail(e); }
+}
+/* ---- Hóa đơn B2B: gọn, để chụp màn hình gửi khách / in ---- */
+async function showInvoice(id) {
+  let o; const base = 'id,code,status,order_date,customer_id,customers(name,venue,pay_terms),order_items(qty,product_id,order_item_prices(unit_price))';
+  try { o = (await q(sb.from('orders').select(base + ',discount,discount_note').eq('id', id)))[0]; } catch (e) { o = (await q(sb.from('orders').select(base).eq('id', id)))[0]; }
+  if (!o) return toast('Không tìm thấy đơn', true);
+  const st = await safe(q(sb.from('app_settings').select('key,value').in('key', ['invoice_title', 'invoice_footer'])));
+  const gs = k => (st.find(x => x.key === k) || {}).value || '';
+  const n = ordNet(o) || { gross: 0, disc: 0, net: 0 }, TERMS = { COD: 'Thanh toán khi nhận hàng', NET7: 'Công nợ 7 ngày', NET15: 'Công nợ 15 ngày', NET30: 'Công nợ 30 ngày' };
+  const td = (t, st2 = '') => h('td', { style: 'padding:7px 6px;border-bottom:1px solid #e5e7eb;' + st2 }, t);
+  const lines = o.order_items.map((i, k) => { const p = Array.isArray(i.order_item_prices) ? i.order_item_prices[0] : i.order_item_prices; const up = p ? +p.unit_price : 0; return h('tr', {}, td(String(k + 1)), td(pname(i.product_id)), td(String(i.qty), 'text-align:right'), td(vnd(up), 'text-align:right'), td(vnd(up * i.qty), 'text-align:right;font-weight:600')); });
+  const sum = (l, v, b) => h('div', { style: 'display:flex;justify-content:space-between;padding:3px 0;' + (b ? 'font-size:18px;font-weight:700;border-top:2px solid #111;margin-top:6px;padding-top:8px' : '') }, h('span', {}, l), h('span', {}, v));
+  const sheet = h('div', { id: 'inv-sheet', style: 'background:#fff;color:#111;padding:22px;max-width:560px;width:100%;font-size:14px;border-radius:10px' },
+    h('div', { style: 'text-align:center;margin-bottom:12px' }, h('div', { style: 'font-size:20px;font-weight:800' }, gs('invoice_title') || 'Ăn Tré Hong'), h('div', { style: 'font-size:15px;font-weight:700;margin-top:4px;letter-spacing:1px' }, 'HÓA ĐƠN BÁN HÀNG')),
+    h('div', { style: 'display:flex;justify-content:space-between;margin-bottom:10px;font-size:13px' }, h('div', {}, h('div', {}, 'Số: ', h('b', {}, o.code)), h('div', {}, 'Ngày: ' + o.order_date.split('-').reverse().join('/'))), h('div', { style: 'text-align:right' }, h('div', {}, 'Khách hàng'), h('b', {}, (o.customers || {}).name || ''))),
+    h('table', { style: 'width:100%;border-collapse:collapse' }, h('thead', {}, h('tr', { style: 'background:#f3f4f6;font-size:12px;text-align:left' }, ['#', 'Sản phẩm', 'SL', 'Đơn giá', 'Thành tiền'].map((x, k) => h('th', { style: 'padding:7px 6px;' + (k > 1 ? 'text-align:right' : '') }, x)))), h('tbody', {}, lines)),
+    h('div', { style: 'margin-top:12px' }, sum('Tổng tiền hàng', vnd(n.gross)), n.disc > 0 ? sum('Giảm giá' + (o.discount_note ? ' (' + o.discount_note + ')' : ''), '− ' + vnd(n.disc)) : null, sum('TỔNG THANH TOÁN', vnd(n.net), true)),
+    h('div', { style: 'margin-top:12px;font-size:12px;color:#444' }, 'Hình thức: ' + (TERMS[(o.customers || {}).pay_terms] || (o.customers || {}).pay_terms || '')),
+    gs('invoice_footer') ? h('div', { style: 'margin-top:10px;font-size:12px;color:#444;white-space:pre-line' }, gs('invoice_footer')) : null,
+    h('div', { style: 'margin-top:12px;text-align:center;font-size:13px' }, 'Cảm ơn quý khách!'));
+  const m = h('div', { class: 'modal', style: 'overflow:auto;align-items:flex-start', onclick: e => { if (e.target === m) m.remove(); } }, h('div', { style: 'width:100%;max-width:560px;margin:auto' }, sheet,
+    h('div', { class: 'row end no-print', style: 'margin-top:8px' }, h('button', { class: 'btn ghost', onclick: () => m.remove() }, 'Đóng'), h('button', { class: 'btn', onclick: () => { document.body.classList.add('print-inv'); window.print(); setTimeout(() => document.body.classList.remove('print-inv'), 500); } }, 'In / Lưu PDF'))));
+  document.body.appendChild(m);
 }
 
 async function auditView() {
@@ -486,7 +552,7 @@ const MV_VI = { purchase_in: 'Nhập mua', production_out: 'Xuất sản xuất'
 const NOOUTLET = ['imp', 'live', 'agent', 'admin', 'menu', 'dash', 'orders', 'cust', 'batch', 'audit', 'mat', 'recipe', 'po', 'deliv', 'trade', 'tasks', 'rep'];
 const SALES_ROLES = ['ADMIN', 'OPERATIONS_MANAGER', 'SALES_MANAGER', 'SALES'];
 // Cập nhật/xóa qua RLS không báo lỗi khi bị từ chối (0 dòng) → tự kiểm tra để không báo "đã lưu" giả
-const mut = async p => { const d = await q(p.select('id')); if (!d || !d.length) throw new Error('Không có quyền hoặc không có bản ghi nào được thay đổi'); return d; };
+const mut = async (p, col = 'id') => { const d = await q(p.select(col)); if (!d || !d.length) throw new Error('Không có quyền hoặc không có bản ghi nào được thay đổi'); return d; };
 const safe = p => Promise.resolve(p).catch(() => []);
 const nz = v => (v === '' ? null : v);
 
@@ -576,11 +642,11 @@ async function custView() {
     h('div', { style: 'font-weight:600;font-size:12px;color:var(--mut);margin-bottom:6px' }, s + ' (' + rows.filter(c => c.stage === s).length + ')'),
     rows.filter(c => c.stage === s).map(c => h('div', { style: 'background:#fff;border-radius:8px;padding:8px;margin-bottom:6px;font-size:13px' }, h('b', {}, c.name), h('div', { style: 'color:var(--mut);font-size:12px' }, (c.venue || '') + ' • ' + (c.salesperson || '')),
       canEdit ? h('select', { style: 'width:100%;margin-top:4px;padding:3px', value: c.stage, onchange: async e => { try { await mut(sb.from('customers').update({ stage: e.target.value }).eq('id', c.id)); go('cust'); } catch (x) { fail(x); } } }, STAGES.map(x => h('option', { value: x }, x))) : null)))));
-  const tbl = h('div', { class: 'card' }, table(['Mã', 'Khách hàng', 'Loại hình', 'Giai đoạn', 'Bảng giá', 'Thanh toán', 'Hạn mức', 'Dư nợ', ''], rows.map(c => { const f = fin(c); return [c.code, h('b', {}, c.name, c.active === false ? ' ' : null, c.active === false ? badge('Đã tắt', 'mut') : null), c.venue, c.stage, c.price_tier, c.pay_terms, f ? fm(f.credit_limit) : '—',
+  const tbl = h('div', { class: 'card' }, table(['Mã', 'Khách hàng', 'Loại hình', 'Giai đoạn', 'Bảng giá', 'Thanh toán', 'Hạn mức', 'Dư nợ', ''], rows.map(c => { const f = fin(c); return [c.code, h('b', {}, c.name, c.active === false ? ' ' : null, c.active === false ? badge('Đã khoá', 'mut') : null), c.venue, c.stage, c.price_tier, c.pay_terms, f ? fm(f.credit_limit) : '—',
     f ? h('span', { style: f.balance > f.credit_limit * .8 && f.credit_limit > 0 ? 'color:var(--bad);font-weight:600' : '' }, fm(f.balance)) : '—',
     h('div', { class: 'row' }, canEdit ? h('button', { class: 'btn ghost sm', onclick: () => custEdit(c) }, 'Sửa') : null, custAdminBtns(c),
       canPay && f && f.balance > 0 ? h('button', { class: 'btn sm', onclick: async () => { const v = await dialog('Ghi nhận thu tiền — ' + c.name, [{ k: 'a', l: 'Số tiền thu (đ)', type: 'number', val: f.balance }], 'Ghi nhận'); if (!v) return; try { await rpc('record_payment', { p_customer: c.id, p_amount: v.a }); toast('Đã ghi nhận'); go('cust'); } catch (e) { fail(e); } } }, 'Thu tiền') : null,
-      is('ADMIN') && f ? h('button', { class: 'btn ghost sm', onclick: async () => { const v = await dialog('Hạn mức công nợ — ' + c.name, [{ k: 'l', l: 'Hạn mức (đ)', type: 'number', val: f.credit_limit }]); if (!v || v.l == null) return; try { await mut(sb.from('customer_finance').update({ credit_limit: v.l }).eq('customer_id', c.id)); toast('Đã lưu'); go('cust'); } catch (e) { fail(e); } } }, 'Hạn mức') : null)]; })));
+      is('ADMIN') && f ? h('button', { class: 'btn ghost sm', onclick: async () => { const v = await dialog('Hạn mức công nợ — ' + c.name, [{ k: 'l', l: 'Hạn mức (đ)', type: 'number', val: f.credit_limit }]); if (!v || v.l == null) return; try { await mut(sb.from('customer_finance').update({ credit_limit: v.l }).eq('customer_id', c.id), 'customer_id'); toast('Đã lưu'); go('cust'); } catch (e) { fail(e); } } }, 'Hạn mức') : null)]; })));
   return h('div', {}, h('div', { class: 'row', style: 'margin-bottom:10px' }, canEdit ? h('button', { class: 'btn', onclick: () => custEdit(null) }, '+ Khách hàng') : null,
     h('button', { class: 'btn ghost', onclick: () => { S._cv = kan ? 'table' : 'kanban'; go('cust'); } }, kan ? 'Xem bảng' : 'Xem Kanban (giai đoạn)')), kan ? board : tbl);
 }
@@ -663,9 +729,10 @@ async function matView() {
 async function omatView() {
   const o = S.oid, outlet = S.outlets.find(x => x.id === o);
   if (!outlet || outlet.kind !== 'store') return h('div', { class: 'empty' }, 'Chọn một điểm bán ở ô chọn điểm phía trên để xem nguyên liệu của điểm đó.');
-  let [mats, st, cen, costs, mv] = await Promise.all([safe(q(sb.from('materials').select('id,name,unit,kind').eq('active', true).order('name'))),
+  let [mats, st, cen, costs, mv, reqs, need] = await Promise.all([safe(q(sb.from('materials').select('id,name,unit,kind').eq('active', true).order('name'))),
     q(sb.from('outlet_material_stock').select('material_id,qty').eq('outlet_id', o)), safe(q(sb.from('material_stock').select('material_id,qty'))), safe(q(sb.from('material_costs').select('*'))),
-    q(sb.from('outlet_material_movements').select('material_id,qty,kind,note,created_at').eq('outlet_id', o).order('id', { ascending: false }).limit(40))]);
+    q(sb.from('outlet_material_movements').select('material_id,qty,kind,note,created_at').eq('outlet_id', o).order('id', { ascending: false }).limit(40)),
+    safe(rpc('outlet_supply_requests', { p_outlet: o })), safe(rpc('outlet_recipe_need', { p_outlet: o }))]);
   if (!mats.length) mats = (await safe(rpc('outlet_materials', { p_outlet: o }))).map(x => ({ id: x.material_id, name: x.name, unit: x.unit, kind: x.kind }));   // nhân viên điểm bán: chỉ thấy nguyên liệu của điểm mình
   const have = id => +((st.find(x => x.material_id === id) || {}).qty || 0), central = id => +((cen.find(x => x.material_id === id) || {}).qty || 0);
   const canSend = is('ADMIN', 'OPERATIONS_MANAGER', 'WAREHOUSE'), canWork = is('ADMIN', 'OPERATIONS_MANAGER', 'PRODUCTION', 'OUTLET_MANAGER', 'OUTLET_STAFF'), showCost = is('ADMIN', 'OPERATIONS_MANAGER', 'FINANCE');
@@ -692,9 +759,20 @@ async function omatView() {
     const items = list.map(m => ({ material_id: m.id, actual: v['a' + m.id] ?? 0, return_qty: v['r' + m.id] ?? 0 }));
     try { const d = await rpc('outlet_close_materials', { p_outlet: o, p_items: items, p_note: v.note || null }); toast('Đã chốt ' + d.items + ' nguyên liệu' + (d.short_items ? '. Thiếu ' + d.short_items + ' mặt hàng' + (showCost ? ', giá trị ' + fm(d.loss_value) : '') : '. Không chênh lệch')); go('omat'); } catch (e) { fail(e); }
   };
+  const lackMap = new Map(); (Array.isArray(need) ? need : []).forEach(r => { if (+r.have + 1e-9 < +r.need) { const e = lackMap.get(r.material_id) || { id: r.material_id, name: r.material_name, unit: r.material_unit, prods: [] }; e.prods.push(pname(r.product_id)); lackMap.set(r.material_id, e); } });
+  const lackList = [...lackMap.values()], openReq = (Array.isArray(reqs) ? reqs : []).filter(x => x.status === 'open'), canAsk = is('ADMIN', 'OPERATIONS_MANAGER', 'OUTLET_MANAGER', 'OUTLET_STAFF');
+  const RS = { open: ['Đang chờ cấp', 'warn'], done: ['Đã cấp', 'ok'], cancelled: ['Đã hủy', 'mut'] };
+  const resolve = async (x, st2) => { try { await rpc('resolve_supply_request', { p_id: x.id, p_status: st2 }); toast(st2 === 'cancelled' ? 'Đã hủy đề nghị' : 'Đã xử lý'); go('omat'); } catch (e) { fail(e); } };
+  const needCard = (lackList.length || (Array.isArray(reqs) && reqs.length)) ? h('div', { class: 'card' }, h('h3', {}, 'Thiếu nguyên liệu / đề nghị cấp hàng'),
+    lackList.length ? h('div', { class: 'warn' }, h('b', {}, 'Món không bán được vì thiếu: '), lackList.map(x => x.name + ' → ' + [...new Set(x.prods)].join(', ')).join(' · ')) : null,
+    canAsk && lackList.length ? h('div', { class: 'row', style: 'margin:8px 0' }, h('button', { class: 'btn amber', onclick: async () => { if (await askSupply(o, lackList)) go('omat'); } }, 'Đề nghị cấp hàng')) : null,
+    Array.isArray(reqs) && reqs.length ? table(['Nguyên liệu', 'Xin', 'Ghi chú', 'Lúc', 'Trạng thái', ''], reqs.map(x => [h('b', {}, x.name), x.qty != null ? x.qty + ' ' + x.unit : '—', x.note || '', vnTime(x.created_at), badge(RS[x.status][0], RS[x.status][1]),
+      x.status === 'open' ? h('div', { class: 'row' }, canSend ? h('button', { class: 'btn sm', onclick: () => send({ id: x.material_id, name: x.name, unit: x.unit }) }, 'Giao') : null, h('button', { class: 'btn ghost sm', onclick: () => resolve(x, 'cancelled') }, canSend ? 'Bỏ qua' : 'Hủy đề nghị')) : null]))
+      : null) : null;
   return h('div', {}, h('div', { class: 'card' }, h('h3', {}, 'Nguyên liệu tại ' + outlet.name),
       h('div', { style: 'color:var(--mut);margin-bottom:8px' }, 'Quy trình: kho trung tâm giao nguyên liệu → điểm bán bấm "Chế biến" khi có order (tự trừ nguyên liệu, thành phẩm vào tồn của điểm để bán) → cuối ngày "Chốt cuối ngày" để đếm lại và trả phần còn dư về kho.'),
       h('div', { class: 'row' }, canWork ? h('button', { class: 'btn', onclick: make }, '+ Chế biến') : null, canWork ? h('button', { class: 'btn amber', onclick: close }, 'Chốt cuối ngày') : null)),
+    needCard,
     h('div', { class: 'card' }, table(['Nguyên liệu', 'Tồn tại điểm', ...(canSend ? ['Kho trung tâm'] : []), ...(showCost ? ['Giá bình quân (kho TT)'] : []), ''],
       mats.map(m => [h('b', {}, m.name), have(m.id) + ' ' + m.unit, ...(canSend ? [central(m.id) + ' ' + m.unit] : []), ...(showCost ? [avg(m.id) != null ? fm(avg(m.id)) : '—'] : []),
         canSend ? h('button', { class: 'btn sm', onclick: () => send(m) }, 'Giao') : null]))),
@@ -1195,8 +1273,8 @@ function custAdminBtns(c) {
   const out = [];
   if (is('ADMIN', 'OPERATIONS_MANAGER', 'SALES_MANAGER')) out.push(h('button', { class: 'btn amber sm', onclick: async () => {
     const on = c.active !== false;
-    if (!await confirmBox(on ? 'Tắt "' + c.name + '"? Không tạo được đơn mới cho khách này; lịch sử giữ nguyên.' : 'Bật lại "' + c.name + '"?')) return;
-    try { await rpc('set_customer_active', { p_id: c.id, p_active: !on }); go('cust'); } catch (e) { fail(e); } } }, c.active === false ? 'Bật' : 'Tắt'));
+    if (!await confirmBox(on ? 'Khoá "' + c.name + '"? Không tạo được đơn mới cho khách này; lịch sử giữ nguyên.' : 'Mở khoá "' + c.name + '"?')) return;
+    try { await rpc('set_customer_active', { p_id: c.id, p_active: !on }); go('cust'); } catch (e) { fail(e); } } }, c.active === false ? 'Mở khoá' : 'Khoá'));
   if (is('ADMIN')) {
     out.push(h('button', { class: 'btn ghost sm', onclick: async () => {
       const v = await dialog('Chỉnh dư nợ — ' + c.name, [{ k: 'b', l: 'Dư nợ mới (đ)', type: 'number' }, { k: 'r', l: 'Lý do (bắt buộc)' }], 'Lưu'); if (!v || v.b == null) return;
@@ -1268,7 +1346,7 @@ async function adminView() {
     try { await mut(sb.from('outlets').update({ name: v.name, address: v.address || null }).eq('id', o.id)); await reshell(); } catch (e) { fail(e); }
   };
   const outletsCard = h('div', { class: 'card' }, h('div', { class: 'row', style: 'justify-content:space-between;margin-bottom:8px' }, h('h3', { style: 'margin:0' }, 'Điểm bán & kho'), h('button', { class: 'btn', onclick: addOutlet }, '+ Thêm điểm bán')),
-    table(['Mã', 'Tên', 'Loại', 'Địa chỉ', 'Trạng thái', ''], S.outlets.map(o => [o.code, h('b', {}, o.name), o.kind === 'store' ? 'Điểm bán' : 'Kho', o.address || '', o.active === false ? badge('Đã tắt', 'mut') : badge('Hoạt động', 'ok'),
+    table(['Mã', 'Tên', 'Loại', 'Địa chỉ', 'Trạng thái', ''], S.outlets.map(o => [o.code, h('b', {}, o.name), o.kind === 'store' ? 'Điểm bán' : 'Kho', o.address || '', o.active === false ? badge('Đã khoá', 'mut') : badge('Hoạt động', 'ok'),
       h('div', { class: 'row' }, h('button', { class: 'btn ghost sm', onclick: () => editOutlet(o) }, 'Sửa'),
         h('button', { class: 'btn amber sm', onclick: async () => { const on = o.active !== false; if (!await confirmBox((on ? 'Tắt' : 'Bật lại') + ' "' + o.name + '"? ' + (on ? 'Không bán hay chuyển hàng tới điểm này nữa; lịch sử giữ nguyên.' : ''))) return; try { await mut(sb.from('outlets').update({ active: !on }).eq('id', o.id)); await reshell(); } catch (e) { fail(e); } } }, o.active === false ? 'Bật' : 'Tắt'),
         h('button', { class: 'btn red sm', onclick: async () => { if (!await confirmBox('Xóa vĩnh viễn "' + o.name + '"? Chỉ xóa được khi chưa có ca bán, hóa đơn, sổ kho hay phiếu chuyển.')) return; try { await rpc('delete_outlet', { p_id: o.id }); toast('Đã xóa'); await reshell(); } catch (e) { fail(e); } } }, 'Xóa'))])));
