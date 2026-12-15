@@ -1072,10 +1072,10 @@ async function impView() {
 
 /* ---------- Công thức (BOM) & giá vốn ---------- */
 async function recipeView() {
-  const [lines, mats, costs, pcost, prices] = await Promise.all([q(sb.from('recipes').select('id,product_id,material_id,qty_per_pack')), q(sb.from('materials').select('id,name,kind,unit').order('name')),
+  const [lines, mats, costs, pcost, prices] = await Promise.all([q(sb.from('recipes').select('id,product_id,material_id,qty_per_pack')), q(sb.from('materials').select('id,name,kind,unit,yield_pct').order('name')).catch(() => q(sb.from('materials').select('id,name,kind,unit').order('name'))),
     safe(q(sb.from('material_costs').select('*'))), safe(q(sb.from('product_costs').select('*'))), safe(q(sb.from('product_prices').select('*')))]);
   const canEdit = is('ADMIN', 'OPERATIONS_MANAGER'), showCost = is('ADMIN', 'OPERATIONS_MANAGER', 'FINANCE');
-  const mat = id => mats.find(m => m.id === id) || {}, avg = id => +((costs.find(c => c.material_id === id) || {}).avg_cost || 0);
+  const mat = id => mats.find(m => m.id === id) || {}, avg = id => +((costs.find(c => c.material_id === id) || {}).avg_cost || 0), yl = id => { const y = +(mat(id).yield_pct); return y > 0 && y <= 100 ? 100 / y : 1; };   // hệ số thô/thành phẩm (tỷ lệ thu hồi)
   const addLine = async p => {
     const v = await dialog('Thêm vào công thức ' + p.id, [{ k: 'm', l: 'Nguyên liệu / bao bì', opts: mats.map(m => [m.id, m.name + ' (' + m.unit + ')']) }, { k: 'q', l: 'Lượng cho 1 pack (theo đơn vị của nguyên liệu)', type: 'number' }]); if (!v) return;
     try { await q(sb.from('recipes').insert({ product_id: p.id, material_id: v.m, qty_per_pack: v.q })); toast('Đã thêm'); go('recipe'); } catch (e) { fail(e); }
@@ -1087,11 +1087,11 @@ async function recipeView() {
   if (!mats.length && canEdit) return h('div', { class: 'warn' }, 'Chưa có nguyên liệu nào. Vào "Kho nguyên liệu" thêm nguyên liệu và bao bì trước, rồi quay lại đây lập công thức.');
   return h('div', {}, S.products.map(p => {
     const ls = lines.filter(l => l.product_id === p.id), pc = pcost.find(c => c.product_id === p.id) || {}, pr = prices.find(x => x.product_id === p.id) || {};
-    const sum = k => ls.filter(l => mat(l.material_id).kind === k).reduce((s, l) => s + l.qty_per_pack * avg(l.material_id), 0), ing = sum('ingredient'), pk = sum('packaging');
+    const sum = k => ls.filter(l => mat(l.material_id).kind === k).reduce((s, l) => s + l.qty_per_pack * yl(l.material_id) * avg(l.material_id), 0), ing = sum('ingredient'), pk = sum('packaging');
     const labor = +pc.labor || 0, waste = +pc.waste_pct || 0, cogs = (ing + pk + labor) * (1 + waste / 100), mg = (price) => price > 0 ? ((price - cogs) / price * 100).toFixed(1) + '%' : '—';
     return h('div', { class: 'card' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('h3', { style: 'margin:0' }, p.id + ' — ' + p.name, p.active ? null : ' (đang ẩn)'), canEdit ? h('button', { class: 'btn ghost sm', onclick: () => addLine(p) }, '+ Thêm nguyên liệu') : null),
       !ls.length ? h('div', { class: 'warn', style: 'margin-top:8px' }, 'Chưa có công thức: khi tạo lô, hệ thống sẽ KHÔNG trừ nguyên liệu và không tính giá vốn thật.') : null,
-      table(['Nguyên liệu', 'Loại', 'Lượng / pack', ...(showCost ? ['Đơn giá bình quân', 'Thành tiền'] : []), ''], ls.map(l => { const m = mat(l.material_id); return [m.name, KIND_VI[m.kind], l.qty_per_pack + ' ' + m.unit, ...(showCost ? [fm(avg(l.material_id)), fm(l.qty_per_pack * avg(l.material_id))] : []),
+      table(['Nguyên liệu', 'Loại', 'Lượng / pack', ...(showCost ? ['Đơn giá bình quân', 'Thành tiền'] : []), ''], ls.map(l => { const m = mat(l.material_id); return [m.name, KIND_VI[m.kind], h('span', {}, l.qty_per_pack + ' ' + m.unit, yl(l.material_id) > 1 ? h('div', { style: 'font-size:11px;color:var(--mut)' }, 'thu hồi ' + (+m.yield_pct) + '% → trừ kho ' + +(l.qty_per_pack * yl(l.material_id)).toFixed(4) + ' ' + m.unit + ' thô') : null), ...(showCost ? [fm(avg(l.material_id)), fm(l.qty_per_pack * yl(l.material_id) * avg(l.material_id))] : []),
         canEdit ? h('div', { class: 'row' }, h('button', { class: 'btn ghost sm', onclick: () => editLine(l) }, 'Sửa'), h('button', { class: 'btn red sm', onclick: async () => { if (await confirmBox('Xóa dòng này khỏi công thức?')) { try { await mut(sb.from('recipes').delete().eq('id', l.id)); go('recipe'); } catch (e) { fail(e); } } } }, 'Xóa')) : null]; })),
       showCost ? h('div', { class: 'grid', style: 'margin-top:10px' }, [['Nguyên liệu / pack', fm(ing)], ['Bao bì / pack', fm(pk)], ['Nhân công / pack', fm(labor)], ['Hao hụt', waste + '%'], ['Giá vốn / pack', fm(cogs)], ['Biên LN so với giá bán lẻ', mg(+p.retail_price)], ['Biên LN so với giá B2B', mg(+pr.b2b_price)]].map(k => h('div', { class: 'kpi' }, h('span', {}, k[0]), h('b', {}, k[1])))) : null,
       canEdit ? h('div', { style: 'margin-top:8px' }, h('button', { class: 'btn ghost sm', onclick: () => setLabor(p, pc) }, 'Sửa nhân công & hao hụt')) : null);
